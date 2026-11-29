@@ -190,7 +190,7 @@ final class Store: ObservableObject {
         }.map(\.element)
     }
     var listable: [Agent] { agents.filter { $0.seen && !$0.hidden && $0.mood != .done } }
-    var needsYouCount: Int { agents.filter { $0.mood == .needsYou && !$0.hidden && inFilter($0) }.count }
+    var needsYouCount: Int { agents.filter { $0.mood == .needsYou && $0.seen && !$0.hidden && inFilter($0) }.count }
     let desktopIndex = DesktopSessions()
     var doneLocals: Set<String> = []  // desktop sessions in the sidebar's Done group (own or through a parent)
     var desktopByCli: [String: DesktopSession] = [:]
@@ -200,11 +200,24 @@ final class Store: ObservableObject {
     @Published var accountLabels: [String: String] = [:]  // account key → "Sparklink", "name@gmail.com"…
     var configAccounts: [String: String] = [:]  // config folder → account key
     /// nil = all accounts
-    @Published var accountFilter: String? = UserDefaults.standard.string(forKey: "accountFilter") {
-        didSet { UserDefaults.standard.set(accountFilter, forKey: "accountFilter") }
+    /// (the stress test's widget shares these settings, so it starts on all accounts and never saves a pick)
+    @Published var accountFilter: String? = testMode ? nil : UserDefaults.standard.string(forKey: "accountFilter") {
+        didSet {
+            if !testMode { UserDefaults.standard.set(accountFilter, forKey: "accountFilter") }
+            releaseUnseenAsks()
+        }
+    }
+
+    /// A held question whose session you can no longer see (filed under Done, archived, other account picked)
+    /// would wait up to ~10 minutes with no card: hand it back to Claude's own prompt right away.
+    func releaseUnseenAsks() {
+        for a in agents where !a.asks.isEmpty && (a.hidden || !inFilter(a)) {
+            for ask in a.asks { answer(ask.id, nil) }
+        }
     }
     func accountOf(_ a: Agent) -> String? { a.account ?? a.configDir.flatMap { configAccounts[$0] } }
-    func inFilter(_ a: Agent) -> Bool { accountFilter == nil || accountOf(a) == accountFilter }
+    /// A session whose account isn't known (yet) is never filtered out: better shown than a question nobody sees.
+    func inFilter(_ a: Agent) -> Bool { accountFilter == nil || accountOf(a).map { $0 == accountFilter } ?? true }
     /// Accounts in the menu: the ones with a session listed, plus the one picked.
     var accountChoices: [(key: String, label: String)] {
         var keys = Set(listable.compactMap(accountOf))
@@ -250,7 +263,11 @@ final class Store: ObservableObject {
                 if s.sideChat { a.hidden = true }
             } else if Date().timeIntervalSince(a.lookedUpAt ?? .distantPast) > 10 {  // brand new: not indexed yet
                 a.lookedUpAt = Date()
-                if let info = desktopSession(sid) { a.localId = info.localId; if info.sideChat { a.hidden = true } }
+                if let info = desktopSession(sid, home: a.desktopHome) {
+                    a.localId = info.localId
+                    a.account = info.account
+                    if info.sideChat { a.hidden = true }
+                }
             }
         }
         if let l = a.localId, doneLocals.contains(l) { a.hidden = true }
@@ -336,7 +353,7 @@ final class Store: ObservableObject {
             NSSound(named: "Glass")?.play()
         }
         // every new permission card or question, and any session that starts waiting for you
-        if !a.hidden && inFilter(a) && (holdId != nil || (a.mood != before && a.mood == .needsYou)) {
+        if a.seen && !a.hidden && inFilter(a) && (holdId != nil || (a.mood != before && a.mood == .needsYou)) {
             DispatchQueue.main.async { [weak self] in self?.onRequest?() }
         }
         return holdId
@@ -425,6 +442,7 @@ final class Store: ObservableObject {
         guard let i = agents.firstIndex(where: { $0.id == a.id }) else { return }
         // desktop app chats can't be closed from outside: × just clears the row (it comes back if the chat is used again)
         if a.desktop || a.otherApp || a.endedAt != nil || a.claudePid == 0 || kill(pid_t(a.claudePid), 0) != 0 {
+            for ask in a.asks { answer(ask.id, nil) }  // its questions go back to Claude's own prompt
             agents.remove(at: i)
             if openId == a.id { openId = nil }
             return
@@ -582,6 +600,7 @@ final class Store: ObservableObject {
             mirror(s, done, into: &a)
             agents.append(a)
         }
+        releaseUnseenAsks()
     }
 
     private func mirror(_ s: DesktopSession, _ done: Set<String>, into a: inout Agent) {
@@ -592,7 +611,9 @@ final class Store: ObservableObject {
         if a.listedByApp != show { a.listedByApp = show }
         if show && !a.seen { a.seen = true }
         if a.account != s.account { a.account = s.account }
-        if a.desktopHome != s.home { a.desktopHome = s.home }
+        if a.desktopHome == nil { a.desktopHome = s.home }  // the hook's own value, when there is one, is exact
+        // listed again (unarchived, moved out of Done…) after it was marked closed: back to idle, not stuck unseen
+        if show && (a.mood == .done || a.endedAt != nil) { a.mood = .idle; a.detail = "idle"; a.endedAt = nil }
         if a.summary != s.summary { a.summary = s.summary }
         if a.needsAction != s.needsAction { a.needsAction = s.needsAction }
         if a.lastActivity != s.lastActivity { a.lastActivity = s.lastActivity }
@@ -604,26 +625,33 @@ final class Store: ObservableObject {
 
 // MARK: - Claude desktop app sessions
 
-let desktopSessionsDir = FileManager.default.homeDirectoryForCurrentUser
-    .appendingPathComponent("Library/Application Support/Claude/claude-code-sessions")
-
-/// The desktop app keeps one local_….json per Code tab session, holding the CLI session id the hooks report
-/// (cliSessionId). Only files touched in the last 3 days are read: a session that's sending events was just saved.
-func desktopSession(_ cliId: String) -> (localId: String, sideChat: Bool)? {
-    let keys: [URLResourceKey] = [.contentModificationDateKey, .isRegularFileKey]
-    guard let walk = FileManager.default.enumerator(at: desktopSessionsDir, includingPropertiesForKeys: keys) else { return nil }
+/// A brand-new desktop session, before the next index pass: find its file now. Searches the data folder of the app
+/// copy that runs it (the hook's desktop_home), or every "Application Support/Claude*" one; only files saved in the
+/// last 3 days (a session that's sending events was just saved).
+func desktopSession(_ cliId: String, home: String?) -> (localId: String, sideChat: Bool, account: String)? {
+    let fm = FileManager.default
+    let support = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+    let homes = home.map { [URL(fileURLWithPath: $0)] }
+        ?? ((try? fm.contentsOfDirectory(at: support, includingPropertiesForKeys: nil)) ?? []).filter { $0.lastPathComponent.hasPrefix("Claude") }
     let since = Date().addingTimeInterval(-3 * 86400)
     let needle = Data(cliId.utf8)
-    for case let f as URL in walk where f.lastPathComponent.hasPrefix("local_") && f.pathExtension == "json" {
-        guard let v = try? f.resourceValues(forKeys: Set(keys)), v.isRegularFile == true,
-              (v.contentModificationDate ?? .distantPast) > since,
-              let data = try? Data(contentsOf: f), data.range(of: needle) != nil,
-              let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              j["cliSessionId"] as? String == cliId else { continue }
-        let local = j["sessionId"] as? String ?? f.deletingPathExtension().lastPathComponent
-        // a "btw" side chat: started from another session as a side question
-        let side = (j["spawnedFrom"] as? [String: Any])?["btw"] as? Bool == true
-        return (local, side)
+    for h in homes {
+        let base = h.appendingPathComponent("claude-code-sessions")
+        for acct in (try? fm.contentsOfDirectory(at: base, includingPropertiesForKeys: nil)) ?? [] {
+            for org in (try? fm.contentsOfDirectory(at: acct.resolvingSymlinksInPath(), includingPropertiesForKeys: nil)) ?? [] {
+                let files = (try? fm.contentsOfDirectory(at: org, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+                for f in files where f.lastPathComponent.hasPrefix("local_") && f.pathExtension == "json" {
+                    guard ((try? f.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast) > since,
+                          let data = try? Data(contentsOf: f), data.range(of: needle) != nil,
+                          let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          j["cliSessionId"] as? String == cliId else { continue }
+                    let local = j["sessionId"] as? String ?? f.deletingPathExtension().lastPathComponent
+                    // a "btw" side chat: started from another session as a side question
+                    let side = (j["spawnedFrom"] as? [String: Any])?["btw"] as? Bool == true
+                    return (local, side, "\(acct.lastPathComponent)/\(org.lastPathComponent)")
+                }
+            }
+        }
     }
     return nil
 }
@@ -692,8 +720,15 @@ final class DesktopSessions {
                 .filter { $0.lastPathComponent.hasPrefix("local_") && $0.pathExtension == "json" }
             for url in files {
                 let mtime = (try? url.resourceValues(forKeys: keys).contentModificationDate) ?? .distantPast
-                let entry: (mtime: Date, s: DesktopSession?) =
-                    cache[url.path].flatMap { $0.mtime == mtime ? $0 : nil } ?? (mtime, parse(url, account: f.key, home: f.home))
+                var entry: (mtime: Date, s: DesktopSession?)
+                if let c = cache[url.path], c.mtime == mtime {
+                    entry = c
+                } else if let s = parse(url, account: f.key, home: f.home) {
+                    entry = (mtime, s)
+                } else {
+                    // caught mid-save by the app: keep the last good read and try again next time
+                    entry = (cache[url.path]?.mtime ?? .distantPast, cache[url.path]?.s)
+                }
                 fresh[url.path] = entry
                 if let s = entry.s { byLocal[s.localId] = s }
             }
@@ -863,9 +898,12 @@ extension Store {
         }
         guard let msg = row["message"] as? [String: Any] else { return false }
         // Stopped with Esc / the stop button: no Stop hook fires, but the transcript says so, so the bot stops moving.
+        // Only an interrupt newer than the last hook event counts: older ones are history replayed on first read.
+        let content = msg["content"]
+        let texts = (content as? String).map { [$0] } ?? (content as? [[String: Any]] ?? []).compactMap { $0["text"] as? String }
         if row["type"] as? String == "user", a.mood == .working, a.asks.isEmpty,
-           let parts = msg["content"] as? [[String: Any]],
-           parts.contains(where: { ($0["text"] as? String)?.hasPrefix("[Request interrupted by user") == true }) {
+           texts.contains(where: { $0.hasPrefix("[Request interrupted by user") }),
+           let ts = (row["timestamp"] as? String).flatMap(parseISODate), ts >= a.lastSeen.addingTimeInterval(-2) {
             a.mood = .idle
             a.helpers = 0
             a.detail = "stopped · waiting for you"
@@ -1315,6 +1353,15 @@ struct DragHandle: NSViewRepresentable {
     }
     func makeNSView(context: Context) -> NSView { V() }
     func updateNSView(_ nsView: NSView, context: Context) {}
+}
+
+/// Transcript timestamps: "2026-11-29T01:02:03.456Z" (fractional seconds or not).
+func parseISODate(_ s: String) -> Date? {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let d = f.date(from: s) { return d }
+    f.formatOptions = [.withInternetDateTime]
+    return f.date(from: s)
 }
 
 /// "3 min ago", "2 h ago", "4 d ago"
@@ -1945,7 +1992,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             DispatchQueue.main.async { self?.updateBadge() }
         } as AnyObject
         updateBadge()
-        store.onRequest = { [weak self] in self?.showPanel() }
+        store.onRequest = { [weak self] in
+            // open on the full list, where the card is (not the one-row view or another agent's live view)
+            self?.store.collapsed = false
+            self?.store.openId = nil
+            self?.showPanel()
+        }
         if testMode { showPanel() }  // the stress test snapshots the window
 
         server = Server(store: store)

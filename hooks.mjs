@@ -9,7 +9,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const FILE = process.env.CLAUDE_SETTINGS || path.join(os.homedir(), ".claude", "settings.json");
+const GIVEN = process.env.CLAUDE_SETTINGS || path.join(os.homedir(), ".claude", "settings.json");
+// A settings.json that's a symlink (several config folders sharing one file) is edited where it points:
+// the rename below would otherwise replace the link with a plain copy.
+const FILE = (() => { try { return fs.realpathSync(GIVEN); } catch { return GIVEN; } })();
 const MARK = ".agent-huddle/hook.js";
 // Every event the widget listens to. PermissionRequest waits for your click, so it gets 10 minutes.
 const EVENTS = ["SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure",
