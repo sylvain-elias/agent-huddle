@@ -11,6 +11,7 @@ you answer their permission prompts and questions without hunting for the right 
 
 <sub>The animation shows the original floating window; the list and cards look the same in the menu bar version.</sub>
 
+- **Your order, your list.** Drag sessions to reorder them, hide the ones you don't need, dismiss a "Needs you", and see each session's running subagents under it.
 - **Lives in the menu bar.** The icon opens the list just below it, shows how many sessions are waiting for you, and the list pops open by itself when a session asks you something.
 - **One bot per session**, in any folder: idle or working. Bots only move while they're working or waiting for you.
 - **Mirrors the Claude desktop app's sidebar**: every open Code-tab session, idle ones too, with the app's own status after the last turn, or the question it's waiting on. Sessions in a sidebar group named **Done**, archived sessions and btw side chats are left out.
@@ -74,6 +75,10 @@ Updating: `git pull && ./install.sh`. Removing: `./uninstall.sh` (takes out ever
 - **The list opens by itself** when a session asks for permission or has a question.
 - **A card pops up** in the list for each request. Allow, Deny, an "Always …" option, or **In VS Code / In Terminal / …** to answer it there instead. If you don't answer in the widget, Claude's normal prompt is still there.
 - **Click a session** to open it where it runs. **👁** opens the live view. The **⌃** in the header shrinks the list to a single row of bots; the header's **×** closes the list.
+- **Drag a session** onto another to reorder the list; the order is kept across restarts. A session with a card waiting for your answer still comes first until you answer. **Right-click** a session for Move to top / bottom, Hide, and Dismiss "Needs you".
+- **Hidden sessions** leave the list and get no cards, sounds or popups (their questions go to Claude's own prompt). A "N hidden · Show" line at the bottom shows them again, dimmed, so you can right-click → Show again.
+- **Subagents** a session started show under it while they run: type, task, and their latest action. A finished one stays a few seconds.
+- **"Needs you" that won't go away?** Click the small × next to it (or right-click → Dismiss). It comes back only when a later turn asks something new. A bot stuck waiting on a prompt you answered elsewhere goes back to idle.
 - **Each row** shows the session's name, then what it's doing. For an idle desktop app session that's the app's last status, or **"Needs you: …"** in green when it's waiting on you. A grey line adds the account (when showing all accounts), the project folder and how long it's been idle.
 - **× on a row** closes the session's tab in VS Code. For Terminal it only removes the bot from the list: other apps can't close their tabs from outside, so close them there and the bot leaves on its own within a few seconds. Sessions listed from the desktop app's sidebar have no ×: move them to **Done** there (or archive them) and they leave the list. Removing a row with a question still open hands that question back to Claude's own prompt.
 - **The account pill** in the header (shown when sessions from more than one account are open) filters the list, the count, the sound and the popups to one account. Permission requests from the other accounts go straight to Claude's own prompt, including any already waiting when you switch.

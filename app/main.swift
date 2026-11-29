@@ -6,6 +6,7 @@
 import Cocoa
 import Network
 import SwiftUI
+import UniformTypeIdentifiers
 
 // AGENT_HUDDLE_HOME: another state folder (the test harness runs its own copy there, apart from real sessions).
 // AGENT_HUDDLE_TEST=1: turns on the /test/* endpoints and mutes sounds. Both unset = normal widget.
@@ -113,6 +114,8 @@ struct Agent: Identifiable {
     var configDir: String?  // Claude Code config folder (~/.claude, ~/.claude-gmail…), from the transcript path
     var desktopHome: String?  // desktop app data folder ("…/Application Support/Claude-Gmail"): which app copy runs it
     var summary: String?  // the desktop app's one-line status after the last turn
+    var summaryFor: String?  // the turn that summary is about (a dismissed "Needs you" is remembered by it)
+    var subagents: [Subagent] = []  // running (or just finished) subagents, from <transcript>/subagents/
     var needsAction: String?  // …and what it's waiting for from you, if anything
     var lastActivity: Date?
     /// Runs outside VS Code and the desktop app (Terminal, iTerm…): ↗ brings that app forward, × clears the row.
@@ -131,6 +134,15 @@ struct Agent: Identifiable {
     var cwd = ""
     var step: Step?  // from the "▰▰▱ 3/6 · Label" progress lines skills post
     var actions: [Action] = []  // live tool calls read from the transcript, oldest first
+}
+
+/// A subagent a session started (Agent tool, background agents…): <session transcript dir>/subagents/agent-<id>.*
+struct Subagent: Identifiable, Equatable {
+    let id: String
+    let type: String         // "general-purpose", "Explore"…
+    let description: String  // the short task name it was given
+    var running: Bool
+    var activity: String     // its latest tool call ("Bash · git diff…"), or "thinking…"
 }
 
 struct Step: Equatable {
@@ -182,15 +194,81 @@ final class Store: ObservableObject {
     var useKeys: [String: String] = [:]  // transcript tool_use id -> toolKey, to spot results of held questions
     private var nextColor = 0
 
-    var shown: [Agent] {  // seen agents; the ones waiting for you first, otherwise in arrival order
-        // idle and working sessions only: closed ones and the desktop app's Done / archived / side chats are left out
-        listable.filter(inFilter).enumerated().sorted { x, y in
-            let (px, py) = (x.element.mood == .needsYou ? 0 : 1, y.element.mood == .needsYou ? 0 : 1)
-            return px != py ? px < py : x.offset < y.offset
+    /// The list: idle and working sessions (closed ones and the desktop app's Done / archived / side chats are left
+    /// out), on the account picked, minus the ones you hid (unless "show hidden" is on). A session with a card
+    /// waiting for your answer comes first; the rest follow the order you dragged them into, new ones at the end.
+    var shown: [Agent] {
+        let rank = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { x, _ in x })
+        return listable.filter { inFilter($0) && (showHidden || !userHidden.contains(key($0))) }.enumerated().sorted { x, y in
+            let (px, py) = (x.element.asks.isEmpty ? 1 : 0, y.element.asks.isEmpty ? 1 : 0)
+            if px != py { return px < py }
+            let (rx, ry) = (rank[key(x.element)] ?? Int.max, rank[key(y.element)] ?? Int.max)
+            return rx != ry ? rx < ry : x.offset < y.offset
         }.map(\.element)
     }
     var listable: [Agent] { agents.filter { $0.seen && !$0.hidden && $0.mood != .done } }
-    var needsYouCount: Int { agents.filter { $0.mood == .needsYou && $0.seen && !$0.hidden && inFilter($0) }.count }
+    var needsYouCount: Int { agents.filter { $0.mood == .needsYou && $0.seen && canSee($0) }.count }
+    /// Sessions you hid that would otherwise be listed (for the "N hidden" line).
+    var hiddenCount: Int { listable.filter { inFilter($0) && userHidden.contains(key($0)) }.count }
+
+    // Your arrangement, kept across restarts (not in the stress test, whose widget shares these settings).
+    /// A session's lasting id: the desktop app's own id when it has one (its CLI session id can change).
+    func key(_ a: Agent) -> String { a.localId ?? a.id }
+    @Published var order: [String] = testMode ? [] : UserDefaults.standard.stringArray(forKey: "order") ?? [] {
+        didSet { if !testMode { UserDefaults.standard.set(order, forKey: "order") } }
+    }
+    @Published var userHidden: Set<String> = testMode ? [] : Set(UserDefaults.standard.stringArray(forKey: "hiddenSessions") ?? []) {
+        didSet {
+            if !testMode { UserDefaults.standard.set(Array(userHidden), forKey: "hiddenSessions") }
+            releaseUnseenAsks()
+        }
+    }
+    @Published var showHidden = false
+    /// "Needs you" lines you dismissed, by the turn they're about: a later turn's question shows again.
+    @Published var dismissedTurns: Set<String> = testMode ? [] : Set(UserDefaults.standard.stringArray(forKey: "dismissedTurns") ?? []) {
+        didSet { if !testMode { UserDefaults.standard.set(Array(dismissedTurns.suffix(500)), forKey: "dismissedTurns") } }
+    }
+    var dragging: String?  // key of the row being dragged
+    var subCache: [String: (mtime: Date, text: String)] = [:]  // subagent transcript → its latest activity
+
+    /// Not hidden by the app, by you or by the account filter: gets cards, sounds and popups.
+    func canSee(_ a: Agent) -> Bool { !a.hidden && inFilter(a) && !userHidden.contains(key(a)) }
+
+    /// The question from the app's last-turn summary, unless you dismissed it.
+    func needsLine(_ a: Agent) -> String? {
+        guard let n = a.needsAction else { return nil }
+        if let t = a.summaryFor, dismissedTurns.contains(t) { return nil }
+        return n
+    }
+
+    /// Drag and drop: put `dragged` where `target` is, in the order you see, and remember it.
+    func move(_ dragged: String, to target: String) {
+        guard dragged != target else { return }
+        var keys = shown.map(key)
+        guard let from = keys.firstIndex(of: dragged), let to = keys.firstIndex(of: target) else { return }
+        keys.remove(at: from)
+        keys.insert(dragged, at: to)
+        order = keys + order.filter { !keys.contains($0) }
+    }
+    func moveToEdge(_ a: Agent, top: Bool) {
+        var keys = shown.map(key).filter { $0 != key(a) }
+        if top { keys.insert(key(a), at: 0) } else { keys.append(key(a)) }
+        order = keys + order.filter { !keys.contains($0) }
+    }
+    func setHidden(_ a: Agent, _ hide: Bool) {
+        if hide { userHidden.insert(key(a)) } else { userHidden.remove(key(a)) }
+    }
+
+    /// "Needs you" that won't go away: hand any open question back to Claude's own prompt, settle a bot stuck
+    /// waiting (a prompt answered somewhere the hooks don't see), and hide the summary's question for this turn.
+    func dismissNeeds(_ a: Agent) {
+        for ask in a.asks { answer(ask.id, nil) }
+        if let i = agents.firstIndex(where: { $0.id == a.id }), agents[i].mood == .needsYou {
+            agents[i].mood = .idle
+            agents[i].detail = "idle"
+        }
+        if let t = a.summaryFor { dismissedTurns.insert(t) }
+    }
     let desktopIndex = DesktopSessions()
     var doneLocals: Set<String> = []  // desktop sessions in the sidebar's Done group (own or through a parent)
     var desktopByCli: [String: DesktopSession] = [:]
@@ -211,7 +289,7 @@ final class Store: ObservableObject {
     /// A held question whose session you can no longer see (filed under Done, archived, other account picked)
     /// would wait up to ~10 minutes with no card: hand it back to Claude's own prompt right away.
     func releaseUnseenAsks() {
-        for a in agents where !a.asks.isEmpty && (a.hidden || !inFilter(a)) {
+        for a in agents where !a.asks.isEmpty && !canSee(a) {
             for ask in a.asks { answer(ask.id, nil) }
         }
     }
@@ -302,7 +380,7 @@ final class Store: ObservableObject {
         case "PermissionRequest":
             // hidden sessions (side chats, Done, another account than the one picked): no card; the question goes
             // straight back to Claude's own prompt
-            if a.hidden || !inFilter(a) { break }
+            if !canSee(a) { break }
             a.seen = true
             let id = UUID().uuidString
             held[id] = conn
@@ -349,11 +427,11 @@ final class Store: ObservableObject {
         }
         agents[i] = a
         // sound and popup only for sessions you can see (not hidden, and on the account picked in the header)
-        if a.mood != before && a.mood == .needsYou && !a.hidden && inFilter(a) && !muted && !testMode {
+        if a.mood != before && a.mood == .needsYou && canSee(a) && !muted && !testMode {
             NSSound(named: "Glass")?.play()
         }
         // every new permission card or question, and any session that starts waiting for you
-        if a.seen && !a.hidden && inFilter(a) && (holdId != nil || (a.mood != before && a.mood == .needsYou)) {
+        if a.seen && canSee(a) && (holdId != nil || (a.mood != before && a.mood == .needsYou)) {
             DispatchQueue.main.async { [weak self] in self?.onRequest?() }
         }
         return holdId
@@ -615,6 +693,9 @@ final class Store: ObservableObject {
         // listed again (unarchived, moved out of Done…) after it was marked closed: back to idle, not stuck unseen
         if show && (a.mood == .done || a.endedAt != nil) { a.mood = .idle; a.detail = "idle"; a.endedAt = nil }
         if a.summary != s.summary { a.summary = s.summary }
+        if a.summaryFor != s.summaryFor { a.summaryFor = s.summaryFor }
+        // its transcript, so subagents show for desktop sessions the hooks haven't reported since the widget started
+        if a.transcript == nil, let t = s.transcript { a.transcript = t }
         if a.needsAction != s.needsAction { a.needsAction = s.needsAction }
         if a.lastActivity != s.lastActivity { a.lastActivity = s.lastActivity }
         if a.cwd.isEmpty && !s.cwd.isEmpty { a.cwd = s.cwd }
@@ -669,6 +750,31 @@ struct DesktopSession {
     let needsAction: String?  // postTurnSummary.needs_action: what it's waiting for from you
     let account: String       // "<account uuid>/<org uuid>"
     let home: String          // data folder of the app copy that runs it
+    let summaryFor: String?   // postTurnSummaryFor: the turn the summary is about
+    let transcript: String?   // <config folder>/projects/<folder>/<cliSessionId>.jsonl, when found
+}
+
+/// Where Claude Code keeps a session's transcript: <config folder>/projects/<cwd with every non-alphanumeric
+/// character as "-">/<session id>.jsonl. A folder name over 200 characters is cut there and given a hash suffix.
+func transcriptPath(cwd: String, sessionId: String) -> String? {
+    let fm = FileManager.default
+    let home = fm.homeDirectoryForCurrentUser
+    let enc = String(cwd.map { $0.isASCII && ($0.isLetter || $0.isNumber) ? $0 : "-" })
+    let roots = ((try? fm.contentsOfDirectory(at: home, includingPropertiesForKeys: nil)) ?? [])
+        .filter { $0.lastPathComponent.hasPrefix(".claude") }.map { $0.appendingPathComponent("projects") }
+    for r in roots {
+        let p = r.appendingPathComponent(enc).appendingPathComponent(sessionId + ".jsonl").path
+        if fm.fileExists(atPath: p) { return p }
+    }
+    guard enc.count > 200 else { return nil }
+    let prefix = String(enc.prefix(200))
+    for r in roots {
+        for d in (try? fm.contentsOfDirectory(atPath: r.path)) ?? [] where d.hasPrefix(prefix) {
+            let p = r.appendingPathComponent(d).appendingPathComponent(sessionId + ".jsonl").path
+            if fm.fileExists(atPath: p) { return p }
+        }
+    }
+    return nil
 }
 
 /// The desktop app's Code-tab sessions and sidebar groups, for every copy of the app on this Mac (one per account,
@@ -772,7 +878,10 @@ final class DesktopSessions {
                               lastActivity: (j["lastActivityAt"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) },
                               summary: text(turn?["status_detail"]),
                               needsAction: text(turn?["needs_action"]),
-                              account: account, home: home)
+                              account: account, home: home,
+                              summaryFor: text(j["postTurnSummaryFor"]) ?? text(turn?["summarizes_uuid"]),
+                              transcript: (j["isArchived"] as? Bool == true) ? nil
+                                  : text(j["cliSessionId"]).flatMap { id in text(j["cwd"]).flatMap { transcriptPath(cwd: $0, sessionId: id) } })
     }
 
     /// A copy's sidebar groups, re-read when the app saves its config (you moved a session, or the daily task did).
@@ -849,6 +958,73 @@ extension Store {
         }
         let data = (try? JSONSerialization.data(withJSONObject: ["agents": list, "held": held.count, "order": shown.map(\.id)])) ?? Data()
         return String(data: data, encoding: .utf8) ?? "{}"
+    }
+}
+
+// MARK: - Subagents
+
+extension Store {
+    /// Every 2 s: each listed session's subagents, from <transcript without .jsonl>/subagents/agent-<id>.meta.json
+    /// ({agentType, description, finished}) and the latest tool call in agent-<id>.jsonl.
+    func pollSubagents() {
+        let fm = FileManager.default
+        let now = Date()
+        for i in agents.indices where agents[i].seen && canSee(agents[i]) && agents[i].mood != .done {
+            guard let t = agents[i].transcript, t.hasSuffix(".jsonl") else { continue }
+            let dir = URL(fileURLWithPath: String(t.dropLast(6))).appendingPathComponent("subagents")
+            guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else {
+                if !agents[i].subagents.isEmpty { agents[i].subagents = [] }
+                continue
+            }
+            var subs: [(Subagent, Date)] = []
+            for n in names where n.hasSuffix(".meta.json") {
+                let base = String(n.dropLast(10))  // agent-<id>
+                let log = dir.appendingPathComponent(base + ".jsonl")
+                let mod = (try? log.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+                let age = now.timeIntervalSince(mod)
+                guard age < 900 else { continue }  // nothing for 15 min: gone (finished long ago, or its session died)
+                guard let data = try? Data(contentsOf: dir.appendingPathComponent(n)),
+                      let m = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+                let finished = m["finished"] as? Bool == true
+                if finished && age > 20 { continue }  // a finished one stays ~20 s, so you see it complete
+                let activity = finished ? "done" : subActivity(log, mod)
+                subs.append((Subagent(id: base, type: m["agentType"] as? String ?? "agent",
+                                      description: m["description"] as? String ?? "",
+                                      running: !finished, activity: activity), mod))
+            }
+            let list = subs.sorted { ($0.0.running ? 0 : 1, $1.1) < ($1.0.running ? 0 : 1, $0.1) }.map(\.0)
+            if agents[i].subagents != list { agents[i].subagents = list }
+        }
+    }
+
+    /// The latest tool call in a subagent's transcript (last 64 KB), as "Bash · git status".
+    private func subActivity(_ log: URL, _ mod: Date) -> String {
+        if let c = subCache[log.path], c.mtime == mod { return c.text }
+        var text = "thinking…"
+        if let fh = try? FileHandle(forReadingFrom: log) {
+            defer { try? fh.close() }
+            let size = (try? fh.seekToEnd()) ?? 0
+            try? fh.seek(toOffset: size > 65536 ? size - 65536 : 0)
+            let data = (try? fh.readToEnd()) ?? Data()
+            for line in data.split(separator: UInt8(ascii: "\n")).reversed() {
+                guard let row = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+                      row["type"] as? String == "assistant",
+                      let parts = (row["message"] as? [String: Any])?["content"] as? [[String: Any]] else { continue }
+                if let use = parts.last(where: { $0["type"] as? String == "tool_use" }) {
+                    let name = use["name"] as? String ?? "tool"
+                    let input = use["input"] as? [String: Any] ?? [:]
+                    let what = ["description", "command", "file_path", "pattern", "url", "query", "prompt"]
+                        .compactMap { input[$0] as? String }.first ?? ""
+                    let short = what.split(separator: "\n").first.map(String.init) ?? ""
+                    text = short.isEmpty ? name : "\(name) · \(rel(short))"
+                } else {
+                    text = "writing…"
+                }
+                break
+            }
+        }
+        subCache[log.path] = (mod, clip(text, 80))
+        return clip(text, 80)
     }
 }
 
@@ -1364,6 +1540,18 @@ func parseISODate(_ s: String) -> Date? {
     return f.date(from: s)
 }
 
+/// Reorders live while a row is dragged over another, so you see where it lands.
+struct RowDrop: DropDelegate {
+    let target: String
+    let store: Store
+    func dropEntered(info: DropInfo) {
+        guard let d = store.dragging, d != target else { return }
+        withAnimation(.easeInOut(duration: 0.15)) { store.move(d, to: target) }
+    }
+    func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .move) }
+    func performDrop(info: DropInfo) -> Bool { store.dragging = nil; return true }
+}
+
 /// "3 min ago", "2 h ago", "4 d ago"
 func ago(_ d: Date) -> String {
     let s = max(0, Date().timeIntervalSince(d))
@@ -1460,8 +1648,14 @@ struct Row: View {
                         }
                     }
                     // idle desktop sessions: the app's own status after the last turn, or what it's waiting for
-                    if a.mood == .idle, let need = a.needsAction {
-                        Text("Needs you: " + need).font(.system(size: 11, weight: .medium)).foregroundColor(lime).lineLimit(2)
+                    if a.mood == .idle, let need = store.needsLine(a) {
+                        HStack(alignment: .top, spacing: 4) {
+                            Text("Needs you: " + need).font(.system(size: 11, weight: .medium)).foregroundColor(lime).lineLimit(2)
+                            Button { store.dismissNeeds(a) } label: {
+                                Image(systemName: "xmark.circle.fill").font(.system(size: 10)).foregroundColor(lime.opacity(0.6))
+                            }
+                            .buttonStyle(.plain).help("Dismiss (it shows again if a later turn asks something new)")
+                        }
                     } else if a.mood == .idle, let s = a.summary {
                         Text(s).font(.system(size: 11)).foregroundColor(.white.opacity(0.6)).lineLimit(2)
                     } else {
@@ -1469,6 +1663,19 @@ struct Row: View {
                     }
                     if let m = meta { Text(m).font(.system(size: 10)).foregroundColor(.white.opacity(0.38)).lineLimit(1) }
                     if let s = a.step { StepBar(step: s, color: a.color).padding(.top, 3) }
+                    // its subagents, one line each: ● type · task — latest action
+                    ForEach(a.subagents) { s in
+                        HStack(alignment: .firstTextBaseline, spacing: 5) {
+                            Circle().fill(s.running ? lime : Color.white.opacity(0.3)).frame(width: 5, height: 5)
+                            VStack(alignment: .leading, spacing: 0) {
+                                Text(s.description.isEmpty ? s.type : "\(s.type) · \(s.description)")
+                                    .font(.system(size: 10, weight: .semibold)).foregroundColor(.white.opacity(0.75)).lineLimit(1)
+                                Text(s.activity).font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundColor(.white.opacity(0.42)).lineLimit(1).truncationMode(.middle)
+                            }
+                        }
+                        .padding(.leading, 2).padding(.top, 2)
+                    }
                 }
                 Spacer(minLength: 0)
                 VStack(spacing: 2) {
@@ -1492,7 +1699,23 @@ struct Row: View {
             }
             .contentShape(Rectangle())
             .onTapGesture { store.focus(a) }
-            .help("Click to open this session in \(a.appName)")
+            .help("Click to open this session in \(a.appName) · drag to reorder · right-click for more")
+            .contextMenu {
+                Button("Open in \(a.appName)") { store.focus(a) }
+                Button("Watch live") { store.pickedAction = nil; store.openId = a.id }
+                Divider()
+                Button("Move to top") { store.moveToEdge(a, top: true) }
+                Button("Move to bottom") { store.moveToEdge(a, top: false) }
+                Divider()
+                if a.mood == .needsYou || !a.asks.isEmpty || store.needsLine(a) != nil {
+                    Button("Dismiss “Needs you”") { store.dismissNeeds(a) }
+                }
+                if store.userHidden.contains(store.key(a)) {
+                    Button("Show again") { store.setHidden(a, false) }
+                } else {
+                    Button("Hide from the huddle") { store.setHidden(a, true) }
+                }
+            }
             if let ask = a.asks.first, !ask.questions.isEmpty {
                 QuestionCard(ask: ask, store: store, more: a.asks.count - 1, appName: a.appName) { store.answer(ask.id, nil); store.focus(a) }
                     .id(ask.id)
@@ -1514,6 +1737,7 @@ struct Row: View {
         }
         .padding(8)
         .background(RoundedRectangle(cornerRadius: 11).fill(Color.white.opacity(a.mood == .needsYou ? 0.08 : 0.04)))
+        .opacity(store.userHidden.contains(store.key(a)) ? 0.45 : 1)  // hidden, shown because "Show" is on
     }
 }
 
@@ -1877,8 +2101,11 @@ struct Root: View {
                     .lineLimit(1).fixedSize()
                 if !store.shown.isEmpty {
                     Text("\(store.shown.count)").font(.system(size: 10, weight: .medium)).foregroundColor(.white.opacity(0.45))
+                        .fixedSize()
                 }
-                if store.accountChoices.count > 1 || store.accountFilter != nil { AccountPicker(store: store) }
+                if store.accountChoices.count > 1 || store.accountFilter != nil {
+                    AccountPicker(store: store).layoutPriority(1)  // room for "Sparklink" before the spacer shrinks it
+                }
             }
             Spacer()
             if let a = open { IconButton(symbol: "arrow.up.forward.app") { store.focus(a) }.help("Jump to this agent in \(a.appName)") }
@@ -1916,7 +2143,26 @@ struct Root: View {
             }
             // Rows scroll once they'd run past ~85% of the screen; the panel stays content-sized below that.
             ScrollView(.vertical, showsIndicators: rowsHeight > maxRows) {
-                VStack(spacing: 6) { ForEach(store.shown) { a in Row(a: a, store: store) } }
+                VStack(spacing: 6) {
+                    ForEach(store.shown) { a in
+                        Row(a: a, store: store)
+                            // drag a row onto another to put it there (saved)
+                            .onDrag {
+                                store.dragging = store.key(a)
+                                return NSItemProvider(object: store.key(a) as NSString)
+                            }
+                            .onDrop(of: [.text], delegate: RowDrop(target: store.key(a), store: store))
+                    }
+                    if store.hiddenCount > 0 {
+                        Button { store.showHidden.toggle() } label: {
+                            Text(store.showHidden ? "Hide the \(store.hiddenCount) hidden again"
+                                                  : "\(store.hiddenCount) hidden · Show")
+                                .font(.system(size: 10, weight: .medium)).foregroundColor(.white.opacity(0.45))
+                                .frame(maxWidth: .infinity).padding(.vertical, 3)
+                        }
+                        .buttonStyle(.plain).help("Sessions you hid (right-click a row to hide or show it again)")
+                    }
+                }
                     .fixedSize(horizontal: false, vertical: true)
                     .background(GeometryReader { g in
                         Color.clear.onAppear { rowsHeight = g.size.height }
@@ -1958,6 +2204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var server: Server!
     var timer: Timer?
     var tailTimer: Timer?
+    var subTimer: Timer?
     var signals: [DispatchSourceSignal] = []
     var statusItem: NSStatusItem!
     var clickOutside: Any?
@@ -2005,6 +2252,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.store.tidy() }
         store.syncDesktop()  // list the desktop app's open sessions right away
         tailTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.store.pollTranscripts() }
+        subTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.store.pollSubagents() }
 
         for sig in [SIGTERM, SIGINT] {  // launchd stops us with SIGTERM: clean up server.json first
             signal(sig, SIG_IGN)
