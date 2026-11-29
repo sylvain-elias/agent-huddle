@@ -33,8 +33,12 @@ function findClaude() {
     const exe = args.split(" -")[0];
     // bare "claude" = typed by hand in a terminal (shows up without its path)
     if (bin === "claude" || /\/claude$/.test(bin) || /\/share\/claude\/versions\//.test(bin) || /\/claude$/.test(exe)) {
-      const desktop = /\/Application Support\/Claude\/claude-code\//.test(exe);
-      return { claude_pid: pid, claude_ppid: Number(ppid), panel: !desktop && args.includes("stream-json"), desktop };
+      // the desktop app runs its own copy from <data folder>/claude-code/; a second app copy on another
+      // account uses another data folder (e.g. "Application Support/Claude-Gmail"), so report which one
+      const home = exe.match(/^(.*\/Application Support\/Claude[^/]*)\/claude-code\//);
+      const desktop = !!home;
+      return { claude_pid: pid, claude_ppid: Number(ppid), panel: !desktop && args.includes("stream-json"), desktop,
+               ...(home ? { desktop_home: home[1] } : {}) };
     }
     pid = Number(ppid);
   }

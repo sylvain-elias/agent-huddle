@@ -105,6 +105,16 @@ struct Agent: Identifiable {
     var panel = false  // VS Code chat panel session (no terminal to type "go" into)
     var desktop = false  // Claude desktop app session (jump = bring the app forward; × just clears the row)
     var appId = ""  // the app the session runs in (Terminal, iTerm, VS Code…), from the hook's environment
+    var localId: String?  // desktop app sessions: the app's own id (local_…), so a click opens that exact chat
+    var hidden = false  // desktop app session that isn't listed: a "btw" side chat, archived, or in the sidebar's Done group
+    var listedByApp = false  // an open Code-tab session in the desktop app: stays listed while idle, even with no process
+    var lookedUpAt: Date?  // last time we searched the desktop app's session files for this one
+    var account: String?  // "<account uuid>/<org uuid>" of the Claude account it runs on
+    var configDir: String?  // Claude Code config folder (~/.claude, ~/.claude-gmail…), from the transcript path
+    var desktopHome: String?  // desktop app data folder ("…/Application Support/Claude-Gmail"): which app copy runs it
+    var summary: String?  // the desktop app's one-line status after the last turn
+    var needsAction: String?  // …and what it's waiting for from you, if anything
+    var lastActivity: Date?
     /// Runs outside VS Code and the desktop app (Terminal, iTerm…): ↗ brings that app forward, × clears the row.
     var otherApp: Bool { !desktop && !panel && !appId.isEmpty && appId != "com.microsoft.VSCode" }
     /// Name for the "hand it back" button: "In VS Code", "In Claude app", "In Terminal"…
@@ -165,6 +175,7 @@ final class Store: ObservableObject {
         didSet { UserDefaults.standard.set(muted, forKey: "muted") }
     }
     var held: [String: NWConnection] = [:]  // ask id -> the hook request waiting for your click
+    var onRequest: (() -> Void)?  // a session asks you something: the app opens the window
     @Published var openId: String?  // agent shown in the big live view
     @Published var pickedAction: String?  // action picked in that view (nil = follow the latest)
     var tails: [String: Tail] = [:]
@@ -172,12 +183,35 @@ final class Store: ObservableObject {
     private var nextColor = 0
 
     var shown: [Agent] {  // seen agents; the ones waiting for you first, otherwise in arrival order
-        agents.filter { $0.seen }.enumerated().sorted { x, y in
+        // idle and working sessions only: closed ones and the desktop app's Done / archived / side chats are left out
+        listable.filter(inFilter).enumerated().sorted { x, y in
             let (px, py) = (x.element.mood == .needsYou ? 0 : 1, y.element.mood == .needsYou ? 0 : 1)
             return px != py ? px < py : x.offset < y.offset
         }.map(\.element)
     }
-    var needsYouCount: Int { agents.filter { $0.mood == .needsYou }.count }
+    var listable: [Agent] { agents.filter { $0.seen && !$0.hidden && $0.mood != .done } }
+    var needsYouCount: Int { agents.filter { $0.mood == .needsYou && !$0.hidden && inFilter($0) }.count }
+    let desktopIndex = DesktopSessions()
+    var doneLocals: Set<String> = []  // desktop sessions in the sidebar's Done group (own or through a parent)
+    var desktopByCli: [String: DesktopSession] = [:]
+    private var syncing = false
+
+    // Accounts: every Claude Code config folder and desktop app copy on this Mac, by "<account>/<org>".
+    @Published var accountLabels: [String: String] = [:]  // account key → "Sparklink", "name@gmail.com"…
+    var configAccounts: [String: String] = [:]  // config folder → account key
+    /// nil = all accounts
+    @Published var accountFilter: String? = UserDefaults.standard.string(forKey: "accountFilter") {
+        didSet { UserDefaults.standard.set(accountFilter, forKey: "accountFilter") }
+    }
+    func accountOf(_ a: Agent) -> String? { a.account ?? a.configDir.flatMap { configAccounts[$0] } }
+    func inFilter(_ a: Agent) -> Bool { accountFilter == nil || accountOf(a) == accountFilter }
+    /// Accounts in the menu: the ones with a session listed, plus the one picked.
+    var accountChoices: [(key: String, label: String)] {
+        var keys = Set(listable.compactMap(accountOf))
+        if let f = accountFilter { keys.insert(f) }
+        return keys.map { ($0, accountLabels[$0] ?? "Account " + $0.prefix(8)) }.sorted { $0.label < $1.label }
+    }
+    func label(_ key: String?) -> String? { key.map { accountLabels[$0] ?? "Account " + $0.prefix(8) } }
 
     private func index(_ sid: String) -> Int {
         if let i = agents.firstIndex(where: { $0.id == sid }) { return i }
@@ -201,8 +235,25 @@ final class Store: ObservableObject {
         if let p = e["panel"] as? Bool { a.panel = p }
         if let p = e["desktop"] as? Bool { a.desktop = p }
         if let p = e["app_id"] as? String, !p.isEmpty { a.appId = p }
-        if let p = e["transcript_path"] as? String, !p.isEmpty { a.transcript = p }
+        if let p = e["desktop_home"] as? String, !p.isEmpty { a.desktopHome = p }
+        if let p = e["transcript_path"] as? String, !p.isEmpty {
+            a.transcript = p
+            // <config folder>/projects/<project>/<session>.jsonl → which account it runs on
+            if a.configDir == nil, let r = p.range(of: "/projects/", options: .backwards) { a.configDir = String(p[..<r.lowerBound]) }
+        }
         if let p = e["cwd"] as? String, !p.isEmpty, a.cwd.isEmpty { a.cwd = p }
+        // Desktop app session: find its own id and whether it's a side chat (its file can appear a moment late).
+        if a.desktop, a.localId == nil {
+            if let s = desktopByCli[sid] {
+                a.localId = s.localId
+                a.account = s.account
+                if s.sideChat { a.hidden = true }
+            } else if Date().timeIntervalSince(a.lookedUpAt ?? .distantPast) > 10 {  // brand new: not indexed yet
+                a.lookedUpAt = Date()
+                if let info = desktopSession(sid) { a.localId = info.localId; if info.sideChat { a.hidden = true } }
+            }
+        }
+        if let l = a.localId, doneLocals.contains(l) { a.hidden = true }
 
         switch event {
         case "SessionStart":
@@ -232,6 +283,9 @@ final class Store: ObservableObject {
         case "SubagentStop":
             a.helpers = max(0, a.helpers - 1)
         case "PermissionRequest":
+            // hidden sessions (side chats, Done, another account than the one picked): no card; the question goes
+            // straight back to Claude's own prompt
+            if a.hidden || !inFilter(a) { break }
             a.seen = true
             let id = UUID().uuidString
             held[id] = conn
@@ -264,15 +318,26 @@ final class Store: ObservableObject {
             }
         case "SessionEnd":
             settle(&a, a.asks.map(\.id))
-            a.mood = .done
-            a.detail = "session closed"
-            a.endedAt = Date()
+            if a.listedByApp {  // the desktop app stops an idle session's process; it's still open in the sidebar
+                a.mood = .idle
+                a.detail = "idle"
+                a.helpers = 0
+            } else {
+                a.mood = .done
+                a.detail = "session closed"
+                a.endedAt = Date()
+            }
         default:
             break
         }
         agents[i] = a
-        if a.mood != before && a.mood == .needsYou && !muted && !testMode {
+        // sound and popup only for sessions you can see (not hidden, and on the account picked in the header)
+        if a.mood != before && a.mood == .needsYou && !a.hidden && inFilter(a) && !muted && !testMode {
             NSSound(named: "Glass")?.play()
+        }
+        // every new permission card or question, and any session that starts waiting for you
+        if !a.hidden && inFilter(a) && (holdId != nil || (a.mood != before && a.mood == .needsYou)) {
+            DispatchQueue.main.async { [weak self] in self?.onRequest?() }
         }
         return holdId
     }
@@ -333,7 +398,15 @@ final class Store: ObservableObject {
     }
 
     func focus(_ a: Agent) {
-        if a.desktop { bringAppForward("com.anthropic.claudefordesktop"); return }
+        if a.desktop {
+            // the app's own deep link opens that exact session; otherwise just bring the app forward
+            if let id = a.localId, let url = URL(string: "claude://code/continue?session=\(id)") {
+                openInDesktopApp(url, home: a.desktopHome)
+            } else {
+                bringAppForward("com.anthropic.claudefordesktop")
+            }
+            return
+        }
         if a.otherApp { bringAppForward(a.appId); return }
         // Chat-panel tabs: the helper extension opens the session by id through the Claude extension's
         // own command (reveals its tab, or reopens it), so VS Code never asks "allow extension to open URI?".
@@ -389,6 +462,38 @@ final class Store: ObservableObject {
         return dest
     }
 
+    /// With two copies of the desktop app (one per account, each on its own data folder), a plain claude:// link
+    /// goes to whichever copy macOS picks. Hand it to the copy that runs this session instead: the running app
+    /// started with --user-data-dir=<its data folder> (none for the main app's own folder).
+    private func openInDesktopApp(_ url: URL, home: String?) {
+        let mainHome = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Claude").path
+        guard let home, home != mainHome else {
+            if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.anthropic.claudefordesktop"),
+               app.path == "/Applications/Claude.app" {
+                NSWorkspace.shared.open([url], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
+            } else {
+                NSWorkspace.shared.open(url)
+            }
+            return
+        }
+        let ps = Process()
+        ps.executableURL = URL(fileURLWithPath: "/bin/ps")
+        ps.arguments = ["-axo", "pid=,args="]
+        let pipe = Pipe()
+        ps.standardOutput = pipe
+        try? ps.run()
+        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let line = out.split(separator: "\n").first { $0.hasSuffix("/Contents/MacOS/Claude --user-data-dir=\(home)") }
+        guard let pid = line.flatMap({ Int32($0.trimmingCharacters(in: .whitespaces).split(separator: " ").first ?? "") }),
+              let app = NSRunningApplication(processIdentifier: pid)?.bundleURL else {
+            NSWorkspace.shared.open(url)  // that copy isn't running: let macOS (or your link router) pick
+            return
+        }
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.arguments = ["--user-data-dir=\(home)"]
+        NSWorkspace.shared.open([url], withApplicationAt: app, configuration: cfg)
+    }
+
     private func bringVSCodeForward() { bringAppForward("com.microsoft.VSCode") }
 
     private func bringAppForward(_ bundleId: String) {
@@ -403,12 +508,20 @@ final class Store: ObservableObject {
         let now = Date()
         for i in agents.indices where agents[i].endedAt == nil && agents[i].claudePid > 0 && agents[i].asks.isEmpty {
             if kill(pid_t(agents[i].claudePid), 0) != 0 {
-                agents[i].mood = .done
-                agents[i].detail = "session closed"
-                agents[i].endedAt = now
+                if agents[i].listedByApp {  // still open in the desktop app, just without a process now
+                    agents[i].claudePid = 0
+                    agents[i].mood = .idle
+                    agents[i].detail = "idle"
+                    agents[i].helpers = 0
+                } else {
+                    agents[i].mood = .done
+                    agents[i].detail = "session closed"
+                    agents[i].endedAt = now
+                }
             }
         }
         agents.removeAll { a in
+            if a.listedByApp { return false }
             if let end = a.endedAt { return now.timeIntervalSince(end) > 6 }
             return a.claudePid == 0 && now.timeIntervalSince(a.lastSeen) > 7200
         }
@@ -420,7 +533,258 @@ final class Store: ObservableObject {
                 if now.timeIntervalSince(mod) > 20 { try? FileManager.default.removeItem(at: f) }
             }
         }
+        syncDesktop()
     }
+
+    /// Mirror the desktop app's open Code-tab sessions (read off the main thread, applied here).
+    func syncDesktop() {
+        guard !syncing, !testMode else { return }  // the stress test uses only its own fake sessions
+        syncing = true
+        desktopIndex.queue.async { [weak self] in
+            guard let self else { return }
+            let r = self.desktopIndex.refresh()
+            let accounts = claudeAccounts()
+            DispatchQueue.main.async {
+                if self.accountLabels != accounts.labels { self.accountLabels = accounts.labels }
+                self.configAccounts = accounts.configs
+                self.applyDesktop(r.byCli, r.done)
+                self.syncing = false
+            }
+        }
+    }
+
+    private func visible(_ s: DesktopSession, _ done: Set<String>) -> Bool {
+        !s.archived && !s.sideChat && !done.contains(s.localId)
+    }
+
+    private func applyDesktop(_ byCli: [String: DesktopSession], _ done: Set<String>) {
+        doneLocals = done
+        desktopByCli = byCli
+        let cliFor = Dictionary(byCli.values.map { ($0.localId, $0.cliId) }, uniquingKeysWith: { x, _ in x })
+        var listed = Set<String>()
+        for i in agents.indices {
+            guard let s = byCli[agents[i].id] else {
+                // no longer in the app, or the app's session moved on to a new CLI session id (a new row takes over)
+                let movedOn = agents[i].localId.map { cliFor[$0] != nil && cliFor[$0] != agents[i].id } ?? false
+                if agents[i].listedByApp || movedOn { agents[i].listedByApp = false; agents[i].hidden = true }
+                continue
+            }
+            listed.insert(s.cliId)
+            mirror(s, done, into: &agents[i])
+        }
+        for s in byCli.values.sorted(by: { ($0.lastActivity ?? .distantPast) > ($1.lastActivity ?? .distantPast) })
+        where !listed.contains(s.cliId) && visible(s, done) {
+            var a = Agent(id: s.cliId, color: palette[nextColor % palette.count])
+            nextColor += 1
+            a.appId = "com.anthropic.claudefordesktop"
+            a.cwd = s.cwd
+            a.detail = "idle"
+            mirror(s, done, into: &a)
+            agents.append(a)
+        }
+    }
+
+    private func mirror(_ s: DesktopSession, _ done: Set<String>, into a: inout Agent) {
+        let show = visible(s, done)
+        if a.localId != s.localId { a.localId = s.localId }
+        if !a.desktop { a.desktop = true }
+        if a.hidden == show { a.hidden = !show }
+        if a.listedByApp != show { a.listedByApp = show }
+        if show && !a.seen { a.seen = true }
+        if a.account != s.account { a.account = s.account }
+        if a.desktopHome != s.home { a.desktopHome = s.home }
+        if a.summary != s.summary { a.summary = s.summary }
+        if a.needsAction != s.needsAction { a.needsAction = s.needsAction }
+        if a.lastActivity != s.lastActivity { a.lastActivity = s.lastActivity }
+        if a.cwd.isEmpty && !s.cwd.isEmpty { a.cwd = s.cwd }
+        // the sidebar's title wins over a name guessed from the first prompt
+        if !s.title.isEmpty, a.titleRank <= 2, a.name != s.title { a.name = s.title; a.titleRank = 2; a.named = true }
+    }
+}
+
+// MARK: - Claude desktop app sessions
+
+let desktopSessionsDir = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/Application Support/Claude/claude-code-sessions")
+
+/// The desktop app keeps one local_….json per Code tab session, holding the CLI session id the hooks report
+/// (cliSessionId). Only files touched in the last 3 days are read: a session that's sending events was just saved.
+func desktopSession(_ cliId: String) -> (localId: String, sideChat: Bool)? {
+    let keys: [URLResourceKey] = [.contentModificationDateKey, .isRegularFileKey]
+    guard let walk = FileManager.default.enumerator(at: desktopSessionsDir, includingPropertiesForKeys: keys) else { return nil }
+    let since = Date().addingTimeInterval(-3 * 86400)
+    let needle = Data(cliId.utf8)
+    for case let f as URL in walk where f.lastPathComponent.hasPrefix("local_") && f.pathExtension == "json" {
+        guard let v = try? f.resourceValues(forKeys: Set(keys)), v.isRegularFile == true,
+              (v.contentModificationDate ?? .distantPast) > since,
+              let data = try? Data(contentsOf: f), data.range(of: needle) != nil,
+              let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              j["cliSessionId"] as? String == cliId else { continue }
+        let local = j["sessionId"] as? String ?? f.deletingPathExtension().lastPathComponent
+        // a "btw" side chat: started from another session as a side question
+        let side = (j["spawnedFrom"] as? [String: Any])?["btw"] as? Bool == true
+        return (local, side)
+    }
+    return nil
+}
+
+struct DesktopSession {
+    let localId: String  // local_…
+    let cliId: String    // the session id the hooks report
+    let title: String
+    let cwd: String
+    let archived: Bool
+    let sideChat: Bool
+    let parent: String?  // local_… of the session it was started from (nested under it in the sidebar)
+    let lastActivity: Date?
+    let summary: String?      // postTurnSummary.status_detail: the sidebar's one-line status after the last turn
+    let needsAction: String?  // postTurnSummary.needs_action: what it's waiting for from you
+    let account: String       // "<account uuid>/<org uuid>"
+    let home: String          // data folder of the app copy that runs it
+}
+
+/// The desktop app's Code-tab sessions and sidebar groups, for every copy of the app on this Mac (one per account,
+/// each with its own data folder, e.g. "Application Support/Claude" and "Application Support/Claude-Gmail").
+/// Only used on `queue`.
+/// - Sessions: one local_….json per session under <data folder>/claude-code-sessions/<account>/<org>/ (a copy may
+///   link to another's folder; each folder is read once). Files are parsed again only when they change.
+/// - Done: the sidebar's custom group named "Done" (you or a scheduled task file sessions there). Each copy stores
+///   it in its claude_desktop_config.json → preferences.epitaxyPrefs["dframe-group-scopes"][<account>/<org>]:
+///   groups [{id, name}] and assignments {"code:local_…": group id}. A nested session has no entry of its own: it
+///   goes where the session it was started from goes.
+final class DesktopSessions {
+    let queue = DispatchQueue(label: "agent-huddle.desktop-sessions", qos: .utility)
+    private var cache: [String: (mtime: Date, s: DesktopSession?)] = [:]  // file path → parsed
+    private var configs: [String: (mtime: Date?, scopes: [String: (assignments: [String: String], done: Set<String>)])] = [:]
+
+    func refresh() -> (byCli: [String: DesktopSession], done: Set<String>) {
+        let fm = FileManager.default
+        let support = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+        let homes = ((try? fm.contentsOfDirectory(at: support, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.lastPathComponent.hasPrefix("Claude") }
+            .filter { fm.fileExists(atPath: $0.appendingPathComponent("claude-code-sessions").path) }
+        // the sidebar groups of every copy, merged by account
+        var groups: [String: (assignments: [String: String], done: Set<String>)] = [:]
+        for h in homes {
+            for (key, g) in loadGroups(h.appendingPathComponent("claude_desktop_config.json")) {
+                groups[key, default: ([:], [])].assignments.merge(g.assignments) { x, _ in x }
+                groups[key, default: ([:], [])].done.formUnion(g.done)
+            }
+        }
+        // each account folder once (by its real path); it belongs to the copy whose config lists it
+        var folders: [String: (key: String, url: URL, home: String)] = [:]
+        for h in homes {
+            let base = h.appendingPathComponent("claude-code-sessions")
+            for acct in (try? fm.contentsOfDirectory(at: base, includingPropertiesForKeys: nil)) ?? [] {
+                for org in (try? fm.contentsOfDirectory(at: acct.resolvingSymlinksInPath(), includingPropertiesForKeys: nil)) ?? [] {
+                    let key = "\(acct.lastPathComponent)/\(org.lastPathComponent)"
+                    let real = org.resolvingSymlinksInPath().path
+                    let owns = loadGroups(h.appendingPathComponent("claude_desktop_config.json"))[key] != nil
+                    if folders[real] == nil || owns { folders[real] = (key, org, h.path) }
+                }
+            }
+        }
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey]
+        var byLocal: [String: DesktopSession] = [:]
+        var fresh: [String: (mtime: Date, s: DesktopSession?)] = [:]
+        for (_, f) in folders {
+            let files = ((try? fm.contentsOfDirectory(at: f.url, includingPropertiesForKeys: Array(keys))) ?? [])
+                .filter { $0.lastPathComponent.hasPrefix("local_") && $0.pathExtension == "json" }
+            for url in files {
+                let mtime = (try? url.resourceValues(forKeys: keys).contentModificationDate) ?? .distantPast
+                let entry: (mtime: Date, s: DesktopSession?) =
+                    cache[url.path].flatMap { $0.mtime == mtime ? $0 : nil } ?? (mtime, parse(url, account: f.key, home: f.home))
+                fresh[url.path] = entry
+                if let s = entry.s { byLocal[s.localId] = s }
+            }
+        }
+        cache = fresh
+        var done = Set<String>()
+        for (id, s) in byLocal {
+            let g = groups[s.account] ?? ([:], [])
+            var cur: String? = id
+            for _ in 0..<8 {  // own group, else the parent's
+                guard let c = cur else { break }
+                if let group = g.assignments["code:" + c] { if g.done.contains(group) { done.insert(id) }; break }
+                cur = byLocal[c]?.parent
+            }
+        }
+        var byCli: [String: DesktopSession] = [:]
+        // A session copied to the other account keeps its CLI session id: keep the copy used most recently.
+        for s in byLocal.values where !s.cliId.isEmpty {
+            if let o = byCli[s.cliId], (o.lastActivity ?? .distantPast) >= (s.lastActivity ?? .distantPast) { continue }
+            byCli[s.cliId] = s
+        }
+        return (byCli, done)
+    }
+
+    private func parse(_ url: URL, account: String, home: String) -> DesktopSession? {
+        guard let data = try? Data(contentsOf: url),
+              let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let spawned = j["spawnedFrom"] as? [String: Any]
+        let turn = j["postTurnSummary"] as? [String: Any]
+        func text(_ v: Any?) -> String? {
+            guard let s = (v as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
+            return s
+        }
+        return DesktopSession(localId: j["sessionId"] as? String ?? url.deletingPathExtension().lastPathComponent,
+                              cliId: j["cliSessionId"] as? String ?? "",
+                              title: j["title"] as? String ?? "",
+                              cwd: j["cwd"] as? String ?? "",
+                              archived: j["isArchived"] as? Bool == true,
+                              sideChat: spawned?["btw"] as? Bool == true,
+                              parent: spawned?["sessionId"] as? String,
+                              lastActivity: (j["lastActivityAt"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) },
+                              summary: text(turn?["status_detail"]),
+                              needsAction: text(turn?["needs_action"]),
+                              account: account, home: home)
+    }
+
+    /// A copy's sidebar groups, re-read when the app saves its config (you moved a session, or the daily task did).
+    private func loadGroups(_ file: URL) -> [String: (assignments: [String: String], done: Set<String>)] {
+        let mtime = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        if let c = configs[file.path], c.mtime == mtime { return c.scopes }
+        var out: [String: (assignments: [String: String], done: Set<String>)] = [:]
+        if let data = try? Data(contentsOf: file),
+           let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let prefs = (j["preferences"] as? [String: Any])?["epitaxyPrefs"] as? [String: Any],
+           let all = prefs["dframe-group-scopes"] as? [String: Any] {
+            for (key, v) in all {
+                guard let v = v as? [String: Any] else { continue }
+                let groups = v["groups"] as? [[String: Any]] ?? []
+                let done = Set(groups.compactMap { g -> String? in
+                    (g["name"] as? String)?.trimmingCharacters(in: .whitespaces).lowercased() == "done" ? g["id"] as? String : nil
+                })
+                out[key] = (v["assignments"] as? [String: String] ?? [:], done)
+            }
+        }
+        configs[file.path] = (mtime, out)
+        return out
+    }
+}
+
+/// Every Claude Code config folder in your home folder (~/.claude, ~/.claude-gmail…) and the account it's signed
+/// in to (its .claude.json; the default ~/.claude keeps it in ~/.claude.json). Labels: the organisation's name, or
+/// the email address for a personal account ("…'s Organization").
+func claudeAccounts() -> (labels: [String: String], configs: [String: String]) {
+    let fm = FileManager.default
+    let home = fm.homeDirectoryForCurrentUser
+    var labels: [String: String] = [:], configs: [String: String] = [:]
+    let dirs = ((try? fm.contentsOfDirectory(at: home, includingPropertiesForKeys: [.isDirectoryKey])) ?? [])
+        .filter { $0.lastPathComponent.hasPrefix(".claude") && (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+    for dir in dirs {
+        let file = dir.lastPathComponent == ".claude" ? home.appendingPathComponent(".claude.json") : dir.appendingPathComponent(".claude.json")
+        guard let data = try? Data(contentsOf: file),
+              let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let o = j["oauthAccount"] as? [String: Any],
+              let acct = o["accountUuid"] as? String, let org = o["organizationUuid"] as? String else { continue }
+        let key = "\(acct)/\(org)"
+        configs[dir.path] = key
+        let orgName = (o["organizationName"] as? String) ?? ""
+        let email = (o["emailAddress"] as? String) ?? ""
+        labels[key] = !orgName.isEmpty && !orgName.hasSuffix("'s Organization") ? orgName : (email.isEmpty ? orgName : email)
+    }
+    return (labels, configs)
 }
 
 // MARK: - Test endpoints (AGENT_HUDDLE_TEST=1 only)
@@ -498,6 +862,15 @@ extension Store {
             return true
         }
         guard let msg = row["message"] as? [String: Any] else { return false }
+        // Stopped with Esc / the stop button: no Stop hook fires, but the transcript says so, so the bot stops moving.
+        if row["type"] as? String == "user", a.mood == .working, a.asks.isEmpty,
+           let parts = msg["content"] as? [[String: Any]],
+           parts.contains(where: { ($0["text"] as? String)?.hasPrefix("[Request interrupted by user") == true }) {
+            a.mood = .idle
+            a.helpers = 0
+            a.detail = "stopped · waiting for you"
+            return true
+        }
         // A new request from you clears a finished progress bar ("6/6 · Done"); an unfinished one stays
         // (a "go" or an answer mid-job carries on the same job).
         if row["type"] as? String == "user", isPrompt(row, msg["content"]), let s = a.step, s.n >= s.total {
@@ -846,17 +1219,29 @@ struct Blob: View {
     var size: CGFloat = 52
     @ObservedObject private var vis = visibility
 
+    /// Only a bot with something going on moves: working, or waiting for your answer. Idle and done ones hold still.
+    var animated: Bool { mood == .working || mood == .needsYou }
+
     var body: some View {
-        TimelineView(.periodic(from: clockStart, by: !vis.on ? 3600 : mood == .working || mood == .needsYou ? 1.0 / 20 : 1.0 / 5)) { tl in
-            let t = tl.date.timeIntervalSinceReferenceDate + seed
-            // bigger than the bot's 52×52 box so the hop, "?" badge and z aren't clipped; the box sits in the middle
-            Canvas { ctx, _ in ctx.translateBy(x: 10, y: 14); draw(&ctx, t, pose(mood, t)) }
-                .frame(width: 72, height: 80)
+        Group {
+            if animated {
+                TimelineView(.periodic(from: clockStart, by: vis.on ? 1.0 / 20 : 3600)) { tl in
+                    frame(tl.date.timeIntervalSinceReferenceDate + seed)
+                }
+            } else {
+                frame(0.5)  // a fixed moment: eyes open, solid block (idle), still "z" (done)
+            }
         }
         .frame(width: 52, height: 52)
         .scaleEffect(size / 52)
         .frame(width: size, height: size)
         .opacity(mood == .done ? 0.55 : 1)
+    }
+
+    // bigger than the bot's 52×52 box so the hop, "?" badge and z aren't clipped; the box sits in the middle
+    func frame(_ t: Double) -> some View {
+        Canvas { ctx, _ in ctx.translateBy(x: 10, y: 14); draw(&ctx, t, pose(mood, t)) }
+            .frame(width: 72, height: 80)
     }
 
     func draw(_ ctx: inout GraphicsContext, _ t: Double, _ p: Pose) {
@@ -932,6 +1317,59 @@ struct DragHandle: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
+/// "3 min ago", "2 h ago", "4 d ago"
+func ago(_ d: Date) -> String {
+    let s = max(0, Date().timeIntervalSince(d))
+    if s < 60 { return "just now" }
+    if s < 3600 { return "\(Int(s / 60)) min ago" }
+    if s < 86400 { return "\(Int(s / 3600)) h ago" }
+    return "\(Int(s / 86400)) d ago"
+}
+
+/// Header pill: which Claude account's sessions to show. Opens a plain menu (a SwiftUI Menu ignores the styling
+/// inside this panel).
+struct AccountPicker: View {
+    @ObservedObject var store: Store
+    var body: some View {
+        Button {
+            let menu = NSMenu()
+            func add(_ title: String, _ key: String?) {
+                let item = MenuAction.item(title) { store.accountFilter = key }
+                item.state = store.accountFilter == key ? .on : .off
+                menu.addItem(item)
+            }
+            add("All accounts", nil)
+            menu.addItem(.separator())
+            for c in store.accountChoices { add(c.label, c.key) }
+            menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+        } label: {
+            HStack(spacing: 3) {
+                Text(store.label(store.accountFilter) ?? "All accounts").lineLimit(1).truncationMode(.middle)
+                Image(systemName: "chevron.down").font(.system(size: 7, weight: .bold))
+            }
+            .font(.system(size: 10, weight: .medium)).foregroundColor(.white.opacity(0.75))
+            .padding(.horizontal, 7).padding(.vertical, 2.5)
+            .background(Capsule().fill(Color.white.opacity(0.1)))
+            .frame(maxWidth: 120)
+        }
+        .buttonStyle(.plain).help("Show the sessions of one Claude account")
+    }
+}
+
+/// NSMenuItem that runs a closure.
+final class MenuAction: NSObject {
+    let run: () -> Void
+    init(_ run: @escaping () -> Void) { self.run = run }
+    @objc func fire() { run() }
+    static func item(_ title: String, _ run: @escaping () -> Void) -> NSMenuItem {
+        let target = MenuAction(run)
+        let item = NSMenuItem(title: title, action: #selector(fire), keyEquivalent: "")
+        item.target = target
+        item.representedObject = target  // NSMenuItem holds its target weakly; this keeps it alive
+        return item
+    }
+}
+
 struct Pill: View {
     let title: String
     var filled = false
@@ -952,6 +1390,16 @@ struct Row: View {
     @ObservedObject var store: Store
     @State private var armed = false  // × clicked once; a second click within 3 s closes
 
+    /// Grey line: account (when showing all and there's more than one) · project · how long it's been idle.
+    var meta: String? {
+        var parts: [String] = []
+        if store.accountFilter == nil, store.accountChoices.count > 1, let l = store.label(store.accountOf(a)) { parts.append(l) }
+        if a.cwd.contains("/scratch-workspaces/") { parts.append("no folder") }
+        else if !a.cwd.isEmpty { parts.append((a.cwd as NSString).lastPathComponent) }
+        if a.mood == .idle { parts.append(ago(a.lastActivity ?? a.lastSeen)) }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 8) {
@@ -964,13 +1412,23 @@ struct Row: View {
                                 .padding(.horizontal, 4).padding(.vertical, 1).background(Capsule().fill(a.color))
                         }
                     }
-                    Text(a.detail).font(.system(size: 11)).foregroundColor(.white.opacity(0.6)).lineLimit(2)
+                    // idle desktop sessions: the app's own status after the last turn, or what it's waiting for
+                    if a.mood == .idle, let need = a.needsAction {
+                        Text("Needs you: " + need).font(.system(size: 11, weight: .medium)).foregroundColor(lime).lineLimit(2)
+                    } else if a.mood == .idle, let s = a.summary {
+                        Text(s).font(.system(size: 11)).foregroundColor(.white.opacity(0.6)).lineLimit(2)
+                    } else {
+                        Text(a.detail).font(.system(size: 11)).foregroundColor(.white.opacity(0.6)).lineLimit(2)
+                    }
+                    if let m = meta { Text(m).font(.system(size: 10)).foregroundColor(.white.opacity(0.38)).lineLimit(1) }
                     if let s = a.step { StepBar(step: s, color: a.color).padding(.top, 3) }
                 }
                 Spacer(minLength: 0)
                 VStack(spacing: 2) {
-                    IconButton(symbol: "arrow.up.forward.app") { store.focus(a) }.help("Jump to this agent in \(a.appName)")
-                    if armed {
+                    IconButton(symbol: "eye") { store.pickedAction = nil; store.openId = a.id }.help("Watch this agent live")
+                    if a.listedByApp {
+                        // open in the desktop app's sidebar: it leaves the list when you move it to Done there
+                    } else if armed {
                         Button { armed = false; store.close(a) } label: {
                             Text("Close").font(.system(size: 9.5, weight: .bold)).foregroundColor(.white)
                                 .padding(.horizontal, 6).padding(.vertical, 2).background(Capsule().fill(rgb(0xe5484d)))
@@ -986,8 +1444,8 @@ struct Row: View {
                 }
             }
             .contentShape(Rectangle())
-            .onTapGesture { store.pickedAction = nil; store.openId = a.id }
-            .help("Click to watch this agent live")
+            .onTapGesture { store.focus(a) }
+            .help("Click to open this session in \(a.appName)")
             if let ask = a.asks.first, !ask.questions.isEmpty {
                 QuestionCard(ask: ask, store: store, more: a.asks.count - 1, appName: a.appName) { store.answer(ask.id, nil); store.focus(a) }
                     .id(ask.id)
@@ -1369,18 +1827,19 @@ struct Root: View {
             } else {
                 Circle().fill(lime).frame(width: 6, height: 6)
                 Text("Agent Huddle").font(.system(size: 11, weight: .semibold)).foregroundColor(.white.opacity(0.85))
+                    .lineLimit(1).fixedSize()
                 if !store.shown.isEmpty {
                     Text("\(store.shown.count)").font(.system(size: 10, weight: .medium)).foregroundColor(.white.opacity(0.45))
                 }
+                if store.accountChoices.count > 1 || store.accountFilter != nil { AccountPicker(store: store) }
             }
             Spacer()
             if let a = open { IconButton(symbol: "arrow.up.forward.app") { store.focus(a) }.help("Jump to this agent in \(a.appName)") }
             IconButton(symbol: store.muted ? "speaker.slash.fill" : "speaker.wave.2.fill") { store.muted.toggle() }
             IconButton(symbol: "chevron.up") { store.collapsed = true }
-            IconButton(symbol: "xmark") { NSApp.terminate(nil) }
+            IconButton(symbol: "xmark") { (NSApp.delegate as? AppDelegate)?.hidePanel() }.help("Close (the menu bar icon opens it again)")
         }
         .padding(.horizontal, 10).padding(.top, 9).padding(.bottom, 6)
-        .background(DragHandle())
     }
 
     var open: Agent? { store.openId.flatMap { id in store.agents.first { $0.id == id } } }
@@ -1441,7 +1900,6 @@ struct Root: View {
             IconButton(symbol: "chevron.down") { store.collapsed = false }
         }
         .padding(.leading, 8).padding(.trailing, 6).padding(.vertical, 4)
-        .background(DragHandle())
     }
 }
 
@@ -1454,26 +1912,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var timer: Timer?
     var tailTimer: Timer?
     var signals: [DispatchSourceSignal] = []
+    var statusItem: NSStatusItem!
+    var clickOutside: Any?
+    var storeWatch: AnyObject?
 
     func applicationDidFinishLaunching(_ note: Notification) {
         panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 300, height: 80),
                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.level = .floating
+        panel.level = .statusBar
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.hidesOnDeactivate = false
-        panel.isMovableByWindowBackground = true
+        panel.isMovable = false
         panel.becomesKeyOnlyIfNeeded = true
         panel.delegate = self
         panel.contentView = NSHostingView(rootView: Root(store: store) { [weak self] size in self?.fit(size) })
-        placeAtStart()
-        panel.orderFrontRegardless()
+
+        // Menu bar icon: left click opens the window below it, right click offers Quit.
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = statusItem.button {
+            button.image = botIcon()
+            button.imagePosition = .imageLeading
+            button.target = self
+            button.action = #selector(statusClicked)
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.toolTip = "Agent Huddle"
+        }
+        // The number of sessions waiting for you, next to the icon.
+        storeWatch = store.objectWillChange.sink { [weak self] _ in
+            DispatchQueue.main.async { self?.updateBadge() }
+        } as AnyObject
+        updateBadge()
+        store.onRequest = { [weak self] in self?.showPanel() }
+        if testMode { showPanel() }  // the stress test snapshots the window
 
         server = Server(store: store)
         do { try server.start() } catch { NSLog("agent-huddle: server failed: \(error)"); NSApp.terminate(nil) }
         timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.store.tidy() }
+        store.syncDesktop()  // list the desktop app's open sessions right away
         tailTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.store.pollTranscripts() }
 
         for sig in [SIGTERM, SIGINT] {  // launchd stops us with SIGTERM: clean up server.json first
@@ -1518,39 +1996,80 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         try? FileManager.default.removeItem(at: serverFile)
     }
 
-    /// Restore the saved top-right corner, or start in the screen's top-right.
-    private func placeAtStart() {
-        let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        var corner = NSPoint(x: screen.maxX - 16, y: screen.maxY - 16)
-        if let s = UserDefaults.standard.string(forKey: "corner") {
-            let p = NSPointFromString(s)
-            if NSScreen.screens.contains(where: { $0.frame.insetBy(dx: -4, dy: -4).contains(p) }) { corner = p }
+    // MARK: Menu bar
+
+    /// A small bot face (rounded body, two eyes) as a template image, so macOS tints it for light/dark menu bars.
+    private func botIcon() -> NSImage {
+        let img = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
+            let body = NSBezierPath(roundedRect: NSRect(x: 1.5, y: 2.5, width: 15, height: 13), xRadius: 5.5, yRadius: 5.5)
+            NSColor.black.setFill()
+            body.fill()
+            NSGraphicsContext.current?.compositingOperation = .clear
+            NSBezierPath(roundedRect: NSRect(x: 5, y: 6.5, width: 2.4, height: 5), xRadius: 1.2, yRadius: 1.2).fill()
+            NSBezierPath(roundedRect: NSRect(x: 10.6, y: 6.5, width: 2.4, height: 5), xRadius: 1.2, yRadius: 1.2).fill()
+            return true
         }
-        var f = panel.frame
-        f.origin = NSPoint(x: corner.x - f.width, y: corner.y - f.height)
-        panel.setFrame(f, display: false)
+        img.isTemplate = true
+        return img
     }
 
-    /// Resize to the content, keeping the top edge and (on the right half of the screen) the right edge fixed.
-    func fit(_ size: CGSize) {
-        guard size.width > 0, size.height > 0, let panel else { return }
-        var f = panel.frame
-        let screenMid = (panel.screen ?? NSScreen.main)?.frame.midX ?? 0
-        let anchorRight = f.midX > screenMid
-        let top = f.maxY, right = f.maxX
-        f.size = size
-        f.origin.y = top - size.height
-        if anchorRight { f.origin.x = right - size.width }
+    private func updateBadge() {
+        let n = store.needsYouCount
+        statusItem?.button?.title = n > 0 ? " \(n)" : ""
+        statusItem?.button?.toolTip = n > 0 ? "Agent Huddle · \(n) waiting for you" : "Agent Huddle"
+    }
+
+    @objc private func statusClicked() {
+        if NSApp.currentEvent?.type == .rightMouseUp {
+            let menu = NSMenu()
+            menu.addItem(withTitle: "Quit Agent Huddle", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+            statusItem.menu = menu
+            statusItem.button?.performClick(nil)
+            statusItem.menu = nil  // so the next left click toggles the window again
+            return
+        }
+        panel.isVisible ? hidePanel() : showPanel()
+    }
+
+    func showPanel() {
+        place(size: panel.frame.size)
+        panel.orderFrontRegardless()
+        statusItem?.button?.highlight(true)
+        // Close when you click anywhere outside it (clicks in other apps only; our own clicks are handled above).
+        if clickOutside == nil {
+            clickOutside = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+                self?.hidePanel()
+            }
+        }
+    }
+
+    func hidePanel() {
+        panel.orderOut(nil)
+        statusItem?.button?.highlight(false)
+        if let m = clickOutside { NSEvent.removeMonitor(m); clickOutside = nil }
+    }
+
+    /// Put the window just below the menu bar icon, centered on it, kept on screen.
+    private func place(size: CGSize) {
+        var f = NSRect(origin: panel.frame.origin, size: size)
+        if let button = statusItem?.button, let win = button.window {
+            let icon = win.convertToScreen(button.convert(button.bounds, to: nil))
+            let screen = (win.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            f.origin.x = min(max(icon.midX - size.width / 2, screen.minX + 8), screen.maxX - size.width - 8)
+            f.origin.y = icon.minY - 4 - size.height
+        }
         panel.setFrame(f, display: true)
         panel.invalidateShadow()
     }
 
-    func windowDidChangeOcclusionState(_ note: Notification) {
-        visibility.on = panel.occlusionState.contains(.visible)
+    /// Resize to the content, staying anchored under the menu bar icon.
+    func fit(_ size: CGSize) {
+        guard size.width > 0, size.height > 0, panel != nil else { return }
+        place(size: size)
     }
 
-    func windowDidMove(_ note: Notification) {
-        if !testMode { UserDefaults.standard.set(NSStringFromPoint(NSPoint(x: panel.frame.maxX, y: panel.frame.maxY)), forKey: "corner") }
+    func windowDidChangeOcclusionState(_ note: Notification) {
+        visibility.on = panel.occlusionState.contains(.visible)
     }
 }
 
